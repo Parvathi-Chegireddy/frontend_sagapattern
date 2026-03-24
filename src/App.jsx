@@ -40,10 +40,17 @@ export default function App() {
     hasRestoredRef.current = true
 
     const restore = async () => {
-      // Handle OAuth2 callback redirect
+      // ── Handle OAuth2 callback redirect ──────────────────
+      // After Google/GitHub login the oauth2-service redirects here with
+      // display info in the URL AND sets the refreshToken as an HttpOnly
+      // cookie. We must call /refresh to exchange that cookie for an
+      // accessToken — without this step accessToken stays null and every
+      // subsequent API call (place order, get orders, …) gets 401.
       if (window.location.pathname === '/oauth2/callback') {
         const p = new URLSearchParams(window.location.search)
-        setProfile({
+
+        // Build the profile object from URL params (display info only)
+        const oauthProfile = {
           username:    p.get('username')    || 'User',
           displayName: p.get('displayName') || p.get('username') || 'User',
           email:       p.get('email')       || '',
@@ -53,13 +60,46 @@ export default function App() {
           loginMethod: p.get('loginMethod') || 'oauth2',
           methodLabel: p.get('methodLabel') || 'OAuth2',
           provider:    p.get('provider')    || 'oauth2',
-        })
+        }
+
+        // ✅ FIX: Exchange the refreshToken cookie for a real accessToken.
+        // The oauth2-service's OAuth2SuccessHandler already forwarded the
+        // Set-Cookie (refreshToken) from the profile service to the browser.
+        // Calling /refresh here turns that cookie into an in-memory accessToken
+        // so authFetch() can attach it as a Bearer token on all API calls.
+        try {
+          const res = await callRefresh()
+          if (res.ok) {
+            const data = await res.json()
+            setAccessToken(data.accessToken)
+            // Also enrich profile with any server-side data returned
+            // (e.g. role, displayName) in case the URL params differ.
+            oauthProfile.role        = data.role        || oauthProfile.role
+            oauthProfile.roleLabel   = data.roleLabel   || oauthProfile.roleLabel
+            oauthProfile.displayName = data.displayName || oauthProfile.displayName
+            oauthProfile.email       = data.email       || oauthProfile.email
+            oauthProfile.avatar      = data.avatar      || oauthProfile.avatar
+            oauthProfile.methodLabel = data.methodLabel || oauthProfile.methodLabel
+          }
+          // If refresh fails the user is still "logged in" visually but API
+          // calls will return 401. This can happen if the cookie was not
+          // forwarded properly — log it to help debugging.
+          else {
+            console.warn('[OAuth2] /refresh returned', res.status,
+              '— accessToken will be null. Check cookie forwarding in OAuth2SuccessHandler.')
+          }
+        } catch (err) {
+          console.error('[OAuth2] /refresh call failed:', err)
+        }
+
+        // Clean the OAuth2 params out of the URL before setting state
         window.history.replaceState({}, '', '/')
+        setProfile(oauthProfile)
         setLoading(false)
         return
       }
 
-      // Regular session restore via refresh cookie
+      // ── Regular session restore via refresh cookie ────────
       try {
         const res = await callRefresh() // uses the deduplication lock
         if (res.ok) {
@@ -67,13 +107,14 @@ export default function App() {
           setAccessToken(data.accessToken)
           setProfile({
             username:    data.username,
-            displayName: data.username,
-            email:       '',
-            avatar:      '',
-            role:        '',
-            roleLabel:   'USER',
-            methodLabel: 'Session',
-            loginMethod: 'regular',
+            displayName: data.displayName || data.username,
+            email:       data.email       || '',
+            avatar:      data.avatar      || '',
+            role:        data.role        || 'ROLE_USER',
+            roleLabel:   data.roleLabel   || 'USER',
+            loginMethod: data.loginMethod || 'regular',
+            methodLabel: data.methodLabel || 'Password Login',
+            provider:    data.provider    || 'local',
           })
         }
       } catch (_) {
